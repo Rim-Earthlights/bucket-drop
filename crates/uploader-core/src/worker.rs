@@ -115,52 +115,78 @@ pub fn spawn_s3(profile: Option<String>, options: Options) -> std::io::Result<Wo
 
 /// 処理キューの本体。`actions` に届いた `Action` を、届いた順に1つずつ実行する。
 ///
+/// ここを実装するのが課題（その4）。先に下の `is_superseded`（その3）を実装すること。
+/// `upload`（その5）が `todo!()` のままでも、警告と削除のテストは通せる。
+///
 /// 送る側（`ActionSender`）がすべて drop されると、残りを処理してから終わる。
 ///
-/// `S: ObjectStore` はジェネリクス。本番では `S3Store`、テストでは偽物を渡す。
+/// `S: ObjectStore` はジェネリクス。「`ObjectStore` を実装した型なら何でもよい」という意味で、
+/// C# の `where S : IObjectStore` に当たる。本番では `S3Store`、テストでは偽物（`FakeStore`）が渡される。
+///
+/// ルール（繰り返す）:
+///   1. `pending` が空なら、`actions` に次の `Action` が届くまで待つ。
+///      - 届いたら `pending` の末尾に入れる
+///      - 「送る側がもう居ない」と分かったら、繰り返しを終える（関数を終わる）
+///   2. `pending` の先頭から1つ取り出す。
+///   3. 取り出した `Action` の種類で分ける。
+///      - Warn   … `Outcome::Warned` にする（置き場所は呼ばない）
+///      - Delete … `store.delete` を呼ぶ。成功なら `Outcome::Deleted`、失敗なら `Outcome::DeleteFailed`
+///      - Upload … 下の `upload` 関数に任せる。結果は `Option<Outcome>`（何もしなかったときは None）
+///   4. 結果があれば `outcomes` に送る。送れなかった場合（受け取る側が終了している）は無視してよい。
+///
+///   `pending` は、チャンネルから取り出したがまだ実行していない `Action` の置き場。
+///   チャンネルの中身は覗けないので、「このあと同じキーへの操作が控えているか」を
+///   調べられるように、いったんここへ移している（移すのは `upload` の中で呼ぶ `drain`）。
+///
+/// ヒント:
+///   - `VecDeque` は、両端から出し入れできる Vec。`push_back`（末尾に入れる）、`pop_front`（先頭を取り出す。`Option` で返る）
+///   - `actions.recv().await` … 次の1つを待つ。`Option<Action>` で返り、None は「送る側がもう居ない」
+///   - `store.delete(&target).await` … async の呼び出し。戻り値は `Result<(), String>`
+///   - `outcomes.send(値)` … `Result` を返す。結果を使わないときは `let _ = ...;` と書くと警告が出ない
+///   - `loop` は `break` で抜けられる
+///   - `if let Some(x) = 式 { ... }` … Some のときだけ中身を取り出して実行する
+///   - 引数の `mut store` や `mut actions` は、「この関数の中で `&mut` として使う」という印
+///
+/// 考えてみてほしいこと:
+///   Delete の処理では、同じ `target` を `store.delete(&target)` に貸したあとで、`Outcome` の中へ移動させる。
+///   「貸したもの」をそのあとで「移動」できるのはなぜか？
+///   もし `Outcome` を先に作ってから `store.delete` を呼ぼうとしたら、何が起きるかも考えてみてください。
 pub async fn run<S: ObjectStore>(
     mut store: S,
     mut actions: UnboundedReceiver<Action>,
     outcomes: Sender<Outcome>,
     options: Options,
 ) {
-    // チャンネルから取り出したが、まだ実行していない Action。
-    // チャンネルの中身は覗けないので、「このあと同じキーへの操作が控えているか」を
-    // 調べられるように、いったんここへ移す。
     let mut pending: VecDeque<Action> = VecDeque::new();
 
-    loop {
-        if pending.is_empty() {
-            // 何も無ければ、届くまで待つ。None は「送る側がもう居ない」という意味
-            match actions.recv().await {
-                Some(action) => pending.push_back(action),
-                None => break,
-            }
-        }
-        let Some(action) = pending.pop_front() else { continue };
-
-        let outcome = match action {
-            Action::Warn { path, reason } => Some(Outcome::Warned { path, reason }),
-            Action::Delete { target } => Some(match store.delete(&target).await {
-                Ok(()) => Outcome::Deleted { target },
-                Err(reason) => Outcome::DeleteFailed { target, reason },
-            }),
-            Action::Upload { path, target } => {
-                upload(&mut store, &mut actions, &mut pending, path, target, &options).await
-            }
-        };
-
-        if let Some(outcome) = outcome {
-            // 受け取る側が終了していたら送れないが、そのときは無視してよい
-            let _ = outcomes.send(outcome);
-        }
-    }
+    todo!("ここを実装する（その4）")
 }
 
 /// 1つのアップロードを処理する。何もしなかったときは None を返す。
 ///
-/// `path` と `target` を所有で受け取っているのは、最後に `Outcome` へ移動させるため
-/// （plan.rs の「考えてみてほしいこと」と同じ理由）。
+/// ここを実装するのが課題（その5）。
+///
+/// ルール:
+///   1. `wait_until_stable` で、書き込みが終わるまで待つ（W-4）。間隔と上限は `options` に入っている。
+///      - `Err(Gone)`    … `Outcome::Skipped` を返す
+///      - `Err(Timeout)` … `Outcome::UploadFailed` を返す。`reason` は、利用者が読んで分かる文なら自由
+///   2. 待っている間に届いた `Action` を、`drain` で `pending` に取り込む。
+///      そのうえで、同じキーへの操作がこのあとに控えているなら（`is_superseded`）、何もせず None を返す。
+///      - 後ろがアップロード: 1回の保存で「作成」と「変更」が別々に届いたとき。
+///        最後の1回だけ実行すれば、結果は同じで、通知も1回になる（W-3, T-1）。
+///      - 後ろが削除: どうせ消えるので、上げる意味がない。
+///   3. `store.put` を呼ぶ。Content-Type は `content_type(&path)` で決める（S-2）。
+///      - `Ok(())`                      … `Outcome::Uploaded`
+///      - `Err(PutError::FileGone)`     … `Outcome::Skipped`
+///      - `Err(PutError::Failed(理由))` … `Outcome::UploadFailed`
+///
+/// ヒント:
+///   - `store` はすでに `&mut S` なので、`store.put(...)` とそのまま呼べる
+///   - `drain(actions, pending)` も同じ。引数がすでに `&mut` なら、渡すときに `&mut` を付け直さなくてよい
+///   - 文字列の組み立ては `format!`。`Duration::as_secs` で秒数（u64）が取れる
+///   - 途中で結果が決まったら `return Some(...)` / `return None` で抜ける
+///   - `path` と `target` を所有で受け取っているのは、最後に `Outcome` へ移動させるため
+///     （plan.rs の「考えてみてほしいこと」と同じ理由）
 async fn upload<S: ObjectStore>(
     store: &mut S,
     actions: &mut UnboundedReceiver<Action>,
@@ -169,34 +195,7 @@ async fn upload<S: ObjectStore>(
     target: S3Target,
     options: &Options,
 ) -> Option<Outcome> {
-    // 書き込みが終わるまで待つ（W-4）
-    match wait_until_stable(&path, options.stable_interval, options.stable_timeout).await {
-        Ok(()) => {}
-        Err(WaitError::Gone) => return Some(Outcome::Skipped { path }),
-        Err(WaitError::Timeout) => {
-            let reason = format!(
-                "{} 秒待っても、ファイルの書き込みが終わりませんでした",
-                options.stable_timeout.as_secs()
-            );
-            return Some(Outcome::UploadFailed { path, target, reason });
-        }
-    }
-
-    // 待っている間に届いた Action を取り込む。
-    // 同じキーへの操作がこのあとに控えているなら、今回のアップロードはやめる。
-    //   - 後ろがアップロード: 1回の保存で「作成」と「変更」が別々に届いたとき。
-    //     最後の1回だけ実行すれば、結果は同じで、通知も1回になる（W-3, T-1）。
-    //   - 後ろが削除: どうせ消えるので、上げる意味がない。
-    drain(actions, pending);
-    if is_superseded(pending, &target) {
-        return None;
-    }
-
-    match store.put(&path, &target, content_type(&path)).await {
-        Ok(()) => Some(Outcome::Uploaded { path, target }),
-        Err(PutError::FileGone) => Some(Outcome::Skipped { path }),
-        Err(PutError::Failed(reason)) => Some(Outcome::UploadFailed { path, target, reason }),
-    }
+    todo!("ここを実装する（その5）")
 }
 
 /// チャンネルに今たまっている分を、待たずに全部 `pending` へ移す。
@@ -208,11 +207,23 @@ fn drain(actions: &mut UnboundedReceiver<Action>, pending: &mut VecDeque<Action>
 }
 
 /// `pending` の中に、`target` と同じバケット・同じキーへの操作があるか。
+///
+/// ここを実装するのが課題（その3）。async ではない、ふつうの関数。
+///
+/// ルール:
+///   - `pending` の中に、`target` と等しい `S3Target` を持つ Upload か Delete が1つでもあれば true
+///   - Warn は S3 への操作ではないので、数えない
+///
+/// ヒント:
+///   - `VecDeque` も Vec と同じように `iter()` が使える
+///   - `Iterator::any` … 条件に合う要素が1つでもあれば true
+///   - `S3Target` 同士は `==` で比べられる（`PartialEq` を derive してあるため）
+///   - 使わないフィールドは `..` で省ける（`Action::Upload { target, .. }`）
+///   - plan.rs で使った `A { .. } | B { .. } => ...` の形が、ここでも使える
+///   - フィールド名と違う名前で受けたいときは `Action::Delete { target: later }` と書く
+///     （引数の `target` と名前がぶつかるので、ここでは必要になる）
 fn is_superseded(pending: &VecDeque<Action>, target: &S3Target) -> bool {
-    pending.iter().any(|action| match action {
-        Action::Upload { target: later, .. } | Action::Delete { target: later } => later == target,
-        Action::Warn { .. } => false,
-    })
+    todo!("ここを実装する（その3）")
 }
 
 #[cfg(test)]
@@ -284,6 +295,114 @@ mod tests {
         path
     }
 
+    // --- その3: is_superseded ---
+
+    fn queue(actions: Vec<Action>) -> VecDeque<Action> {
+        actions.into_iter().collect()
+    }
+
+    #[test]
+    fn 後ろに何も無ければ_false() {
+        assert!(!is_superseded(&queue(vec![]), &t("a.png")));
+    }
+
+    #[test]
+    fn 後ろに同じキーへのアップロードがあれば_true() {
+        let pending = queue(vec![upload_action(Path::new("x"), "a.png")]);
+        assert!(is_superseded(&pending, &t("a.png")));
+    }
+
+    #[test]
+    fn 後ろに同じキーへの削除があれば_true() {
+        let pending = queue(vec![Action::Delete { target: t("a.png") }]);
+        assert!(is_superseded(&pending, &t("a.png")));
+    }
+
+    #[test]
+    fn 後ろにあるのが別のキーだけなら_false() {
+        let pending = queue(vec![
+            upload_action(Path::new("x"), "b.png"),
+            Action::Delete { target: t("c.png") },
+        ]);
+        assert!(!is_superseded(&pending, &t("a.png")));
+    }
+
+    #[test]
+    fn キーが同じでもバケットが違えば_false() {
+        let other_bucket = S3Target {
+            bucket: "other".to_string(),
+            key: "a.png".to_string(),
+        };
+        let pending = queue(vec![Action::Delete { target: other_bucket }]);
+        assert!(!is_superseded(&pending, &t("a.png")));
+    }
+
+    #[test]
+    fn 警告は数えない() {
+        let pending = queue(vec![Action::Warn {
+            path: PathBuf::from("a.png"),
+            reason: MapError::NoBucketFolder,
+        }]);
+        assert!(!is_superseded(&pending, &t("a.png")));
+    }
+
+    // --- その4: run（警告と削除。upload が todo!() のままでも通る） ---
+
+    #[tokio::test]
+    async fn 警告は_置き場所を呼ばずに_そのまま結果になる() {
+        let path = PathBuf::from(r"D:\share\x.png");
+        let actions = vec![Action::Warn {
+            path: path.clone(),
+            reason: MapError::NoBucketFolder,
+        }];
+
+        let (calls, outcomes) = run_all(actions, false).await;
+
+        assert_eq!(calls, Vec::<String>::new());
+        assert_eq!(
+            outcomes,
+            vec![Outcome::Warned {
+                path,
+                reason: MapError::NoBucketFolder,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn 削除に成功したら_deleted_が出る() {
+        let (calls, outcomes) = run_all(vec![Action::Delete { target: t("a.png") }], false).await;
+
+        assert_eq!(calls, vec!["delete b/a.png"]);
+        assert_eq!(outcomes, vec![Outcome::Deleted { target: t("a.png") }]);
+    }
+
+    #[tokio::test]
+    async fn 削除に失敗したら_成功は出ない() {
+        let (_, outcomes) = run_all(vec![Action::Delete { target: t("a.png") }], true).await;
+
+        assert_eq!(
+            outcomes,
+            vec![Outcome::DeleteFailed {
+                target: t("a.png"),
+                reason: "だめでした".to_string(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn 削除は_届いた順に実行される() {
+        let actions = vec![
+            Action::Delete { target: t("1.png") },
+            Action::Delete { target: t("2.png") },
+            Action::Delete { target: t("3.png") },
+        ];
+        let (calls, _) = run_all(actions, false).await;
+
+        assert_eq!(calls, vec!["delete b/1.png", "delete b/2.png", "delete b/3.png"]);
+    }
+
+    // --- その5: upload ---
+
     #[tokio::test]
     async fn アップロードすると_content_type_が付き_成功が1回出る() {
         let dir = tempfile::tempdir().unwrap();
@@ -306,19 +425,6 @@ mod tests {
             outcomes,
             vec![Outcome::UploadFailed {
                 path,
-                target: t("a.png"),
-                reason: "だめでした".to_string(),
-            }]
-        );
-    }
-
-    #[tokio::test]
-    async fn 削除に失敗したら_成功は出ない() {
-        let (_, outcomes) = run_all(vec![Action::Delete { target: t("a.png") }], true).await;
-
-        assert_eq!(
-            outcomes,
-            vec![Outcome::DeleteFailed {
                 target: t("a.png"),
                 reason: "だめでした".to_string(),
             }]
@@ -400,25 +506,5 @@ mod tests {
 
         assert_eq!(calls, Vec::<String>::new());
         assert_eq!(outcomes, vec![Outcome::Skipped { path }]);
-    }
-
-    #[tokio::test]
-    async fn 警告は_置き場所を呼ばずに_そのまま結果になる() {
-        let path = PathBuf::from(r"D:\share\x.png");
-        let actions = vec![Action::Warn {
-            path: path.clone(),
-            reason: MapError::NoBucketFolder,
-        }];
-
-        let (calls, outcomes) = run_all(actions, false).await;
-
-        assert_eq!(calls, Vec::<String>::new());
-        assert_eq!(
-            outcomes,
-            vec![Outcome::Warned {
-                path,
-                reason: MapError::NoBucketFolder,
-            }]
-        );
     }
 }

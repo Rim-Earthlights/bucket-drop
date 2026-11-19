@@ -25,26 +25,34 @@ pub enum WaitError {
 
 /// `path` の書き込みが終わるまで待つ。
 ///
-/// 少なくとも `interval` 1回分は待つ（2回見比べる必要があるため）。
+/// ここを実装するのが課題（その2）。先に下の `snapshot`（その1）を実装すること。
+///
+/// ルール（この順番で、繰り返す）:
+///   1. `snapshot` で今の状態を調べる。`Err(Gone)` なら、そのまま返して終わる。
+///   2. 今回が「開けた（Some）」で、しかも前回の結果と等しければ、`Ok(())` を返して終わる。
+///   3. そうでなければ、今回の結果を「前回の結果」として覚える。
+///   4. 期限（始めた時刻 + `timeout`）を過ぎていたら、`Err(Timeout)` を返して終わる。
+///   5. `interval` だけ待って、1 に戻る。
+///
+///   最初の1回は「前回の結果」がまだ無い。だから、少なくとも `interval` 1回分は待つことになる。
+///
+/// ヒント:
+///   - `async fn` の中では、ほかの `async fn` を `関数(...).await` で呼ぶ。C# / TypeScript の await と同じ読み方でよい
+///   - `Result` を返す `async fn` は `関数(...).await?` と書ける（`.await` が先、`?` が後）
+///   - `tokio::time::sleep(時間).await` … 待つ。待っている間、スレッドは止まらない
+///   - `Instant::now()` … 今の時刻。`Instant + Duration` で「期限」を作れる。`Instant` 同士は `>=` で比べられる
+///     （このファイルでは `tokio::time::Instant` を use してある）
+///   - 「前回の結果」は `let mut` の変数に持つ。型は `Option<Snapshot>` がそのまま使える
+///   - `Option<Snapshot>` 同士は `==` で比べられる（`Snapshot` に `PartialEq` を derive してあるため）
+///   - `Option::is_some` … 中身があるかを bool で返す
+///   - 繰り返しは `loop { ... }`。抜けるときは `return`
+///
+/// 考えてみてほしいこと:
+///   ルール3で、今回の結果を「前回の結果」の変数に代入すると、今回の結果は移動（ムーブ）する。
+///   その前に、ルール2で2つを `==` で比べている。比べたときには、なぜ移動が起きないのか？
+///   `==` が引数をどう受け取っているか、調べてみてください（`PartialEq::eq` のシグネチャ）。
 pub async fn wait_until_stable(path: &Path, interval: Duration, timeout: Duration) -> Result<(), WaitError> {
-    let deadline = Instant::now() + timeout;
-    // 前回の確認結果。None は「まだ確認していない」か「前回は開けなかった」。
-    let mut last: Option<Snapshot> = None;
-
-    loop {
-        let now = snapshot(path).await?;
-        // 今回開けて（Some）、しかも前回と同じなら、書き込みは終わっている
-        if now.is_some() && now == last {
-            return Ok(());
-        }
-        last = now;
-
-        if Instant::now() >= deadline {
-            return Err(WaitError::Timeout);
-        }
-        // sleep().await の間、このスレッドは止まらず、ほかの非同期処理に順番を譲る
-        tokio::time::sleep(interval).await;
-    }
+    todo!("ここを実装する（その2）")
 }
 
 /// ある時点のファイルの状態。2回分を `==` で比べる。
@@ -56,25 +64,39 @@ struct Snapshot {
 
 /// 今の状態を調べる。
 ///
-/// - `Ok(Some(..))` … 開けた。
-/// - `Ok(None)` … ファイルはあるが、今は開けない（誰かが書いている最中）。
-/// - `Err(Gone)` … ファイルが無い。
+/// ここを実装するのが課題（その1）。
+///
+/// 戻り値の意味:
+///   - `Ok(Some(..))` … 開けた。
+///   - `Ok(None)` … ファイルはあるが、今は開けない（誰かが書いている最中）。
+///   - `Err(Gone)` … ファイルが無い。
+///
+/// ルール:
+///   1. `tokio::fs::metadata(path)` でメタデータ（サイズや更新時刻）を取る。
+///      - 失敗の種類が「見つからない（NotFound）」なら `Err(Gone)`
+///      - それ以外の失敗なら `Ok(None)`
+///   2. 下の `open_unless_being_written(path)` で開いてみる。
+///      - 開けたら `Ok(Some(Snapshot { .. }))`。中身は 1 のメタデータから作る
+///      - 失敗の種類が NotFound なら `Err(Gone)`
+///      - それ以外の失敗なら `Ok(None)`
+///
+/// ヒント:
+///   - `tokio::fs::metadata(path).await` の型は `std::io::Result<Metadata>`。ふつうの Result なので match できる
+///   - `Metadata::len` … サイズ（u64）
+///   - `Metadata::modified` … 更新時刻を `io::Result<SystemTime>` で返す。`Result::ok` で `Option` にできる
+///   - `std::io::Error::kind` … 失敗の種類（`ErrorKind`）を返す。`ErrorKind::NotFound` と `==` で比べられる
+///   - match の腕には条件を足せる（マッチガード）。調べても見つけにくいので、関係ない題材で書き方だけ:
+///     ```text
+///     match "42".parse::<i32>() {
+///         Ok(n) if n > 100 => println!("大きい"),   // Ok で、しかも n > 100 のときだけ
+///         Ok(n) => println!("{n}"),                 // それ以外の Ok
+///         Err(_) => println!("数字ではない"),
+///     }
+///     ```
+///   - 今回は `?` で済ませられない。エラーの種類によって、返すものが `Err` だったり `Ok(None)` だったりするため
+///   - 開けたファイルは使わない。変数に受けてそのままにしておけば、スコープを抜けるときに閉じられる
 async fn snapshot(path: &Path) -> Result<Option<Snapshot>, WaitError> {
-    let meta = match tokio::fs::metadata(path).await {
-        Ok(meta) => meta,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Err(WaitError::Gone),
-        Err(_) => return Ok(None),
-    };
-
-    match open_unless_being_written(path).await {
-        // 開けたファイルはここで drop され、すぐ閉じられる
-        Ok(_file) => Ok(Some(Snapshot {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        })),
-        Err(e) if e.kind() == ErrorKind::NotFound => Err(WaitError::Gone),
-        Err(_) => Ok(None),
-    }
+    todo!("ここを実装する（その1）")
 }
 
 /// 読み取り用に開く。Windows では、ほかのプロセスに「読み取りの共有」だけを許す。
@@ -111,6 +133,42 @@ mod tests {
             }
         }
     }
+
+    // --- その1: snapshot ---
+
+    #[tokio::test]
+    async fn snapshot_ファイルがあれば_サイズと更新時刻が入る() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        std::fs::write(&path, b"abc").unwrap();
+        let modified = std::fs::metadata(&path).unwrap().modified().ok();
+
+        let result = snapshot(&path).await;
+        assert_eq!(result, Ok(Some(Snapshot { len: 3, modified })));
+    }
+
+    #[tokio::test]
+    async fn snapshot_ファイルが無ければ_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nothing.png");
+
+        assert_eq!(snapshot(&path).await, Err(WaitError::Gone));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn snapshot_書き込み用に開かれていたら_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.png");
+        std::fs::write(&path, b"abc").unwrap();
+
+        // 書き込み用に開いたままにする
+        let _holder = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+
+        assert_eq!(snapshot(&path).await, Ok(None));
+    }
+
+    // --- その2: wait_until_stable ---
 
     #[tokio::test]
     async fn 書き込みが終わっているファイルは_ok() {
