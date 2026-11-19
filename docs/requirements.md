@@ -58,7 +58,9 @@ Windows のタスクトレイに常駐するアプリ。指定フォルダ以下
 ## 4. 公開設定（アプリ外の前提）
 
 - バケットは「ACL 無効（オブジェクト所有者の強制）」とし、バケットポリシーで `s3:GetObject` を `Principal: *` に許可して公開する。これはアプリの責務ではなく、セットアップ手順として README に書く。
-- [ ] **[必須] P-1** 上の設定をしたバケットで、アップロードしたオブジェクトに `https://<bucket>.s3.<region>.amazonaws.com/<key>` で認証なしにアクセスでき、ブラウザで画像が表示される。
+- [ ] **[必須] P-1** 上の設定をしたバケットで、アップロードしたオブジェクトに `https://s3.<region>.amazonaws.com/<bucket>/<key>` で認証なしにアクセスでき、ブラウザで画像が表示される。
+  - パス形式にするのは、`rim.public-upload` のようにドットを含むバケット名でも証明書エラーにならないようにするため。`https://<bucket>.s3.<region>.amazonaws.com/` の形式は、ドットを含むバケットでは証明書と一致しない。
+  - 旧アプリで共有済みの `https://s3-<region>.amazonaws.com/<bucket>/<key>` の形式も、バケットとキーは同じ規則なのでそのまま使える。
 - [ ] **[検討] P-2** CloudFront や独自ドメイン経由の URL に対応する（X-8 の URL のベースを設定で変えられれば足りる）。
 
 ## 5. 認証・権限
@@ -66,7 +68,7 @@ Windows のタスクトレイに常駐するアプリ。指定フォルダ以下
 - [ ] **[必須] A-1** 認証情報は **SDK 標準の認証チェーン**（`~/.aws/credentials` のプロファイル、SSO、環境変数）から取得する。アプリの設定ファイルにアクセスキーを保存しない。
 - [ ] **[必須] A-2** 使うプロファイル名を設定で指定できる（未指定なら default）。
 - [ ] **[必須] A-3** 認証できないときは、起動時か初回操作時にわかるエラーを通知する。
-- [ ] **[推奨] A-4** 必要な IAM 権限を README に書く。対象バケットへの `s3:PutObject` / `s3:DeleteObject` / `s3:GetBucketLocation`、X-4 を実装するなら `s3:ListBucket` も。最小権限のポリシー例を載せる。
+- [ ] **[推奨] A-4** 必要な IAM 権限を README に書く。対象バケットへの `s3:PutObject` / `s3:DeleteObject` / `s3:GetBucketLocation` / `s3:AbortMultipartUpload`、X-4 を実装するなら `s3:ListBucket` も。最小権限のポリシー例を載せる。
 
 ## 6. 常駐 UI
 
