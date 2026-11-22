@@ -42,7 +42,11 @@ pub enum Outcome {
     /// 削除できた。
     Deleted { target: S3Target },
     /// アップロードに失敗した。`reason` は利用者に見せる理由。
-    UploadFailed { path: PathBuf, target: S3Target, reason: String },
+    UploadFailed {
+        path: PathBuf,
+        target: S3Target,
+        reason: String,
+    },
     /// 削除に失敗した。
     DeleteFailed { target: S3Target, reason: String },
     /// アップロードする前にファイルが消えていたので、何もしなかった（一時ファイルなど）。
@@ -94,18 +98,22 @@ pub fn spawn_s3(profile: Option<String>, options: Options) -> std::io::Result<Wo
     // tokio のランタイム = async fn を実際に動かす仕組み。`.await` は、これが無いと進まない。
     // `#[tokio::main]` を使うとメインスレッドがランタイムに占有されるので、自分で作って別スレッドに置く。
     // current_thread は「このスレッド1本だけで動かす」種類。処理は1つずつなので、これで足りる。
-    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
 
     // `move` クロージャ: runtime, profile, options, action_rx, outcome_tx の所有権を
     // 新しいスレッドに移す。スレッドは spawn_s3 が終わったあとも動き続けるので、借用では渡せない。
-    std::thread::Builder::new().name("s3-worker".to_string()).spawn(move || {
-        // block_on: 渡した async の処理が終わるまで、このスレッドで動かし続ける。
-        // run は、Action を送る側がすべて無くなるまで終わらない。
-        runtime.block_on(async move {
-            let store = S3Store::new(profile.as_deref()).await;
-            run(store, action_rx, outcome_tx, options).await;
-        });
-    })?;
+    std::thread::Builder::new()
+        .name("s3-worker".to_string())
+        .spawn(move || {
+            // block_on: 渡した async の処理が終わるまで、このスレッドで動かし続ける。
+            // run は、Action を送る側がすべて無くなるまで終わらない。
+            runtime.block_on(async move {
+                let store = S3Store::new(profile.as_deref()).await;
+                run(store, action_rx, outcome_tx, options).await;
+            });
+        })?;
 
     Ok(WorkerHandle {
         actions: action_tx,
@@ -158,8 +166,48 @@ pub async fn run<S: ObjectStore>(
     options: Options,
 ) {
     let mut pending: VecDeque<Action> = VecDeque::new();
+    //   1. `pending` が空なら、`actions` に次の `Action` が届くまで待つ。
+    //      - 届いたら `pending` の末尾に入れる
+    //      - 「送る側がもう居ない」と分かったら、繰り返しを終える（関数を終わる）
+    loop {
+        if pending.is_empty() {
+            match actions.recv().await {
+                Some(action) => pending.push_back(action),
+                None => break,
+            };
+        }
+        //   2. `pending` の先頭から1つ取り出す。
+        let Some(action) = pending.pop_front() else {
+            continue;
+        };
 
-    todo!("ここを実装する（その4）")
+        //   3. 取り出した `Action` の種類で分ける。
+        //      - Warn   … `Outcome::Warned` にする（置き場所は呼ばない）
+        //      - Delete … `store.delete` を呼ぶ。成功なら `Outcome::Deleted`、失敗なら `Outcome::DeleteFailed`
+        //      - Upload … 下の `upload` 関数に任せる。結果は `Option<Outcome>`（何もしなかったときは None）
+        let outcome: Option<Outcome> = match action {
+            Action::Warn { path, reason } => Some(Outcome::Warned { path, reason }),
+            Action::Delete { target } => match store.delete(&target).await {
+                Ok(_) => Some(Outcome::Deleted { target }),
+                Err(e) => Some(Outcome::DeleteFailed { target, reason: e }),
+            },
+            Action::Upload { path, target } => {
+                upload(
+                    &mut store,
+                    &mut actions,
+                    &mut pending,
+                    path,
+                    target,
+                    &options,
+                )
+                .await
+            }
+        };
+        //   4. 結果があれば `outcomes` に送る。送れなかった場合（受け取る側が終了している）は無視してよい。
+        if let Some(outcome) = outcome {
+            let _ = outcomes.send(outcome);
+        }
+    }
 }
 
 /// 1つのアップロードを処理する。何もしなかったときは None を返す。
@@ -195,7 +243,47 @@ async fn upload<S: ObjectStore>(
     target: S3Target,
     options: &Options,
 ) -> Option<Outcome> {
-    todo!("ここを実装する（その5）")
+    //   1. `wait_until_stable` で、書き込みが終わるまで待つ（W-4）。間隔と上限は `options` に入っている。
+    //      - `Err(Gone)`    … `Outcome::Skipped` を返す
+    //      - `Err(Timeout)` … `Outcome::UploadFailed` を返す。`reason` は、利用者が読んで分かる文なら自由
+    match wait_until_stable(&path, options.stable_interval, options.stable_timeout).await {
+        Ok(_) => {}
+        Err(WaitError::Gone) => return Some(Outcome::Skipped { path }),
+        Err(WaitError::Timeout) => {
+            return Some(Outcome::UploadFailed {
+                path,
+                target,
+                reason: format!(
+                    "{}秒待っても書き込みが終わりませんでした",
+                    options.stable_timeout.as_secs()
+                ),
+            });
+        }
+    };
+
+    //   2. 待っている間に届いた `Action` を、`drain` で `pending` に取り込む。
+    //      そのうえで、同じキーへの操作がこのあとに控えているなら（`is_superseded`）、何もせず None を返す。
+    //      - 後ろがアップロード: 1回の保存で「作成」と「変更」が別々に届いたとき。
+    //        最後の1回だけ実行すれば、結果は同じで、通知も1回になる（W-3, T-1）。
+    //      - 後ろが削除: どうせ消えるので、上げる意味がない。
+    drain(actions, pending);
+    if is_superseded(pending, &target) {
+        return None;
+    }
+
+    //   3. `store.put` を呼ぶ。Content-Type は `content_type(&path)` で決める（S-2）。
+    //      - `Ok(())`                      … `Outcome::Uploaded`
+    //      - `Err(PutError::FileGone)`     … `Outcome::Skipped`
+    //      - `Err(PutError::Failed(理由))` … `Outcome::UploadFailed`
+    match store.put(&path, &target, content_type(&path)).await {
+        Ok(()) => Some(Outcome::Uploaded { path, target }),
+        Err(PutError::FileGone) => Some(Outcome::Skipped { path }),
+        Err(PutError::Failed(reason)) => Some(Outcome::UploadFailed {
+            path,
+            target,
+            reason,
+        }),
+    }
 }
 
 /// チャンネルに今たまっている分を、待たずに全部 `pending` へ移す。
@@ -223,7 +311,16 @@ fn drain(actions: &mut UnboundedReceiver<Action>, pending: &mut VecDeque<Action>
 ///   - フィールド名と違う名前で受けたいときは `Action::Delete { target: later }` と書く
 ///     （引数の `target` と名前がぶつかるので、ここでは必要になる）
 fn is_superseded(pending: &VecDeque<Action>, target: &S3Target) -> bool {
-    todo!("ここを実装する（その3）")
+    pending.iter().any(|action| match action {
+        Action::Upload {
+            target: pending_target,
+            ..
+        }
+        | Action::Delete {
+            target: pending_target,
+        } => pending_target == target,
+        Action::Warn { .. } => false,
+    })
 }
 
 #[cfg(test)]
@@ -240,14 +337,32 @@ mod tests {
     }
 
     impl ObjectStore for FakeStore {
-        async fn put(&mut self, _path: &Path, target: &S3Target, content_type: &str) -> Result<(), PutError> {
-            let _ = self.calls.send(format!("put {}/{} {content_type}", target.bucket, target.key));
-            if self.fail { Err(PutError::Failed("だめでした".to_string())) } else { Ok(()) }
+        async fn put(
+            &mut self,
+            _path: &Path,
+            target: &S3Target,
+            content_type: &str,
+        ) -> Result<(), PutError> {
+            let _ = self.calls.send(format!(
+                "put {}/{} {content_type}",
+                target.bucket, target.key
+            ));
+            if self.fail {
+                Err(PutError::Failed("だめでした".to_string()))
+            } else {
+                Ok(())
+            }
         }
 
         async fn delete(&mut self, target: &S3Target) -> Result<(), String> {
-            let _ = self.calls.send(format!("delete {}/{}", target.bucket, target.key));
-            if self.fail { Err("だめでした".to_string()) } else { Ok(()) }
+            let _ = self
+                .calls
+                .send(format!("delete {}/{}", target.bucket, target.key));
+            if self.fail {
+                Err("だめでした".to_string())
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -281,7 +396,16 @@ mod tests {
             stable_interval: Duration::from_millis(10),
             stable_timeout: Duration::from_secs(5),
         };
-        run(FakeStore { calls: calls_tx, fail }, action_rx, outcome_tx, options).await;
+        run(
+            FakeStore {
+                calls: calls_tx,
+                fail,
+            },
+            action_rx,
+            outcome_tx,
+            options,
+        )
+        .await;
 
         // run が終わると、送る側（FakeStore と outcome_tx）は drop されている。
         // だから iter() は、たまっている分を返したあとに終わる
@@ -333,7 +457,9 @@ mod tests {
             bucket: "other".to_string(),
             key: "a.png".to_string(),
         };
-        let pending = queue(vec![Action::Delete { target: other_bucket }]);
+        let pending = queue(vec![Action::Delete {
+            target: other_bucket,
+        }]);
         assert!(!is_superseded(&pending, &t("a.png")));
     }
 
@@ -398,7 +524,10 @@ mod tests {
         ];
         let (calls, _) = run_all(actions, false).await;
 
-        assert_eq!(calls, vec!["delete b/1.png", "delete b/2.png", "delete b/3.png"]);
+        assert_eq!(
+            calls,
+            vec!["delete b/1.png", "delete b/2.png", "delete b/3.png"]
+        );
     }
 
     // --- その5: upload ---
@@ -411,7 +540,13 @@ mod tests {
         let (calls, outcomes) = run_all(vec![upload_action(&path, "a.png")], false).await;
 
         assert_eq!(calls, vec!["put b/a.png image/png"]);
-        assert_eq!(outcomes, vec![Outcome::Uploaded { path, target: t("a.png") }]);
+        assert_eq!(
+            outcomes,
+            vec![Outcome::Uploaded {
+                path,
+                target: t("a.png")
+            }]
+        );
     }
 
     #[tokio::test]
@@ -436,15 +571,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = file_in(&dir, "new.png");
 
-        let actions = vec![Action::Delete { target: t("old.png") }, upload_action(&path, "new.png")];
+        let actions = vec![
+            Action::Delete {
+                target: t("old.png"),
+            },
+            upload_action(&path, "new.png"),
+        ];
         let (calls, outcomes) = run_all(actions, false).await;
 
         assert_eq!(calls, vec!["delete b/old.png", "put b/new.png image/png"]);
         assert_eq!(
             outcomes,
             vec![
-                Outcome::Deleted { target: t("old.png") },
-                Outcome::Uploaded { path, target: t("new.png") },
+                Outcome::Deleted {
+                    target: t("old.png")
+                },
+                Outcome::Uploaded {
+                    path,
+                    target: t("new.png")
+                },
             ]
         );
     }
@@ -454,7 +599,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = file_in(&dir, "a.png");
 
-        let actions = vec![Action::Delete { target: t("a.png") }, upload_action(&path, "a.png")];
+        let actions = vec![
+            Action::Delete { target: t("a.png") },
+            upload_action(&path, "a.png"),
+        ];
         let (calls, _) = run_all(actions, false).await;
 
         assert_eq!(calls, vec!["delete b/a.png", "put b/a.png image/png"]);
@@ -470,7 +618,13 @@ mod tests {
         let (calls, outcomes) = run_all(actions, false).await;
 
         assert_eq!(calls, vec!["put b/a.png image/png"]);
-        assert_eq!(outcomes, vec![Outcome::Uploaded { path, target: t("a.png") }]);
+        assert_eq!(
+            outcomes,
+            vec![Outcome::Uploaded {
+                path,
+                target: t("a.png")
+            }]
+        );
     }
 
     #[tokio::test]
@@ -482,7 +636,10 @@ mod tests {
         let actions = vec![upload_action(&a, "a.png"), upload_action(&b, "b.jpg")];
         let (calls, _) = run_all(actions, false).await;
 
-        assert_eq!(calls, vec!["put b/a.png image/png", "put b/b.jpg image/jpeg"]);
+        assert_eq!(
+            calls,
+            vec!["put b/a.png image/png", "put b/b.jpg image/jpeg"]
+        );
     }
 
     #[tokio::test]
@@ -490,7 +647,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = file_in(&dir, "a.png");
 
-        let actions = vec![upload_action(&path, "a.png"), Action::Delete { target: t("a.png") }];
+        let actions = vec![
+            upload_action(&path, "a.png"),
+            Action::Delete { target: t("a.png") },
+        ];
         let (calls, outcomes) = run_all(actions, false).await;
 
         assert_eq!(calls, vec!["delete b/a.png"]);

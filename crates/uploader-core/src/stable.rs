@@ -51,8 +51,26 @@ pub enum WaitError {
 ///   ルール3で、今回の結果を「前回の結果」の変数に代入すると、今回の結果は移動（ムーブ）する。
 ///   その前に、ルール2で2つを `==` で比べている。比べたときには、なぜ移動が起きないのか？
 ///   `==` が引数をどう受け取っているか、調べてみてください（`PartialEq::eq` のシグネチャ）。
-pub async fn wait_until_stable(path: &Path, interval: Duration, timeout: Duration) -> Result<(), WaitError> {
-    todo!("ここを実装する（その2）")
+pub async fn wait_until_stable(
+    path: &Path,
+    interval: Duration,
+    timeout: Duration,
+) -> Result<(), WaitError> {
+    let deadline = Instant::now() + timeout;
+    let mut prev: Option<Snapshot> = None;
+
+    loop {
+        let current = snapshot(path).await?; // 1
+        if current.is_some() && current == prev {
+            return Ok(()); // 2
+        } else {
+            prev = current; // 3
+        }
+        if Instant::now() >= deadline {
+            return Err(WaitError::Timeout); // 4
+        }
+        tokio::time::sleep(interval).await; // 5
+    }
 }
 
 /// ある時点のファイルの状態。2回分を `==` で比べる。
@@ -96,7 +114,24 @@ struct Snapshot {
 ///   - 今回は `?` で済ませられない。エラーの種類によって、返すものが `Err` だったり `Ok(None)` だったりするため
 ///   - 開けたファイルは使わない。変数に受けてそのままにしておけば、スコープを抜けるときに閉じられる
 async fn snapshot(path: &Path) -> Result<Option<Snapshot>, WaitError> {
-    todo!("ここを実装する（その1）")
+    let result = tokio::fs::metadata(path).await;
+
+    let metadata = match result {
+        Ok(m) => m,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(WaitError::Gone),
+        Err(_) => return Ok(None),
+    };
+
+    let file = open_unless_being_written(path).await;
+
+    match file {
+        Ok(_) => Ok(Some(Snapshot {
+            len: metadata.len(),
+            modified: metadata.modified().ok(),
+        })),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Err(WaitError::Gone),
+        Err(_) => return Ok(None),
+    }
 }
 
 /// 読み取り用に開く。Windows では、ほかのプロセスに「読み取りの共有」だけを許す。
@@ -107,7 +142,11 @@ async fn snapshot(path: &Path) -> Result<Option<Snapshot>, WaitError> {
 async fn open_unless_being_written(path: &Path) -> std::io::Result<tokio::fs::File> {
     // Windows API の定数 FILE_SHARE_READ。0 にすると、読み取りの共有も許さない完全な排他になる
     const FILE_SHARE_READ: u32 = 1;
-    tokio::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).await
+    tokio::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+        .await
 }
 
 /// Windows 以外には同じ仕組みが無いので、ふつうに開けるかだけを見る。
@@ -206,7 +245,8 @@ mod tests {
         });
 
         // 書き足しが続く間（約50ms）は安定しないように、確認の間隔を長めにする
-        let result = wait_until_stable(&path, Duration::from_millis(200), Duration::from_secs(5)).await;
+        let result =
+            wait_until_stable(&path, Duration::from_millis(200), Duration::from_secs(5)).await;
         writer.join().unwrap();
         assert_eq!(result, Err(WaitError::Gone));
     }
@@ -228,7 +268,8 @@ mod tests {
 
         // 確認の間隔（100ms）は、書き足しの間隔（30ms）より長い。
         // だから、書いている間は毎回サイズが変わって見える
-        let result = wait_until_stable(&path, Duration::from_millis(100), Duration::from_secs(5)).await;
+        let result =
+            wait_until_stable(&path, Duration::from_millis(100), Duration::from_secs(5)).await;
         let len_when_stable = std::fs::metadata(&path).unwrap().len();
         writer.join().unwrap();
 
@@ -251,7 +292,8 @@ mod tests {
         });
 
         // 書き込みは約 400ms 続くが、150ms であきらめる
-        let result = wait_until_stable(&path, Duration::from_millis(50), Duration::from_millis(150)).await;
+        let result =
+            wait_until_stable(&path, Duration::from_millis(50), Duration::from_millis(150)).await;
         writer.join().unwrap();
         assert_eq!(result, Err(WaitError::Timeout));
     }
@@ -266,7 +308,10 @@ mod tests {
         // 書き込み用に開いたまま 200ms 持ち続ける（サイズは変えない）
         let holder_path = path.clone();
         let holder = std::thread::spawn(move || {
-            let f = std::fs::OpenOptions::new().write(true).open(&holder_path).unwrap();
+            let f = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&holder_path)
+                .unwrap();
             std::thread::sleep(Duration::from_millis(200));
             drop(f);
         });
@@ -278,6 +323,9 @@ mod tests {
         holder.join().unwrap();
 
         assert_eq!(result, Ok(()));
-        assert!(started.elapsed() >= Duration::from_millis(140), "開かれている間に ok になっている");
+        assert!(
+            started.elapsed() >= Duration::from_millis(140),
+            "開かれている間に ok になっている"
+        );
     }
 }
