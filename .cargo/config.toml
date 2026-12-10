@@ -1,0 +1,5 @@
+# C ランタイム（VCRUNTIME140.dll など）を exe に埋め込む。
+# これが無いと、Visual C++ 再頒布可能パッケージが入っていない PC では起動できない。
+# 「小さい単体 exe」にするための設定。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

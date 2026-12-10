@@ -13,6 +13,7 @@ use std::path::Path;
 use aws_config::retry::RetryConfig;
 use aws_config::{BehaviorVersion, Region, SdkConfig};
 use aws_sdk_s3::Client;
+use aws_sdk_s3::config::ProvideCredentials;
 use aws_sdk_s3::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_s3::primitives::{ByteStream, Length};
 use aws_sdk_s3::types::{ChecksumAlgorithm, CompletedMultipartUpload, CompletedPart};
@@ -34,6 +35,8 @@ const LOCATOR_REGION: &str = "us-east-1";
 pub struct S3Store {
     /// 認証情報や再試行の設定。リージョンごとの Client を作るときの元にする。
     base: SdkConfig,
+    /// 設定で指定されたプロファイル名。エラーの文に入れるために覚えておく。
+    profile: Option<String>,
     /// バケットのリージョンを調べるための Client。
     locator: Client,
     /// バケット名 → そのバケットのリージョン向けの Client（S-5 のキャッシュ）。
@@ -59,8 +62,26 @@ impl S3Store {
         let locator = client_for_region(&base, LOCATOR_REGION);
         S3Store {
             base,
+            profile: profile.map(str::to_string),
             locator,
             clients: HashMap::new(),
+        }
+    }
+
+    /// 認証情報を読み込めるかを確かめる（A-3）。S3 への通信はしない。
+    ///
+    /// 失敗したときの文は、1行目が要約（通知に出す）、2行目以降が SDK の詳しい説明（ログに残す）。
+    pub async fn check_credentials(&self) -> Result<(), String> {
+        let name = self.profile.as_deref().unwrap_or("default");
+        let Some(provider) = self.base.credentials_provider() else {
+            return Err(format!("プロファイル {name} の認証情報がありません"));
+        };
+        match provider.provide_credentials().await {
+            Ok(_) => Ok(()),
+            Err(e) => Err(format!(
+                "プロファイル {name} の認証情報を読み込めませんでした\n{}",
+                error_chain(&e)
+            )),
         }
     }
 
@@ -88,7 +109,7 @@ impl S3Store {
             Some("EU") => "eu-west-1",
             Some(region) => region,
         };
-        eprintln!("[s3] バケット {bucket} のリージョン: {region}");
+        tracing::info!(bucket, region, "バケットのリージョンを確認しました");
 
         let client = client_for_region(&self.base, region);
         self.clients.insert(bucket.to_string(), client.clone());

@@ -5,3 +5,9 @@ resolver = "3"
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
+
+# 配布用（cargo build --release）の設定。exe を小さくする。
+[profile.release]
+lto = true          # クレートをまたいで最適化し、使わないコードを消す
+codegen-units = 1   # ビルドは遅くなるが、exe が小さくなる
+strip = true        # デバッグ用の記号を exe から取り除く

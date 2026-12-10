@@ -3,5 +3,18 @@ name = "uploader-tray"
 edition.workspace = true
 version.workspace = true
 
+# できる exe の名前を bucket-drop.exe にする（パッケージ名は uploader-tray のまま）
+[[bin]]
+name = "bucket-drop"
+path = "src/main.rs"
+
 [dependencies]
+single-instance = "0.3"
+tao = "0.37"
+tauri-winrt-notification = "0.8"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3.23", features = ["chrono"] }
+tray-icon = "0.26"
 uploader-core = { path = "../uploader-core" }
+winreg = "0.56"

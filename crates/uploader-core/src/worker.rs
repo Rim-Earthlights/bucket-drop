@@ -53,6 +53,9 @@ pub enum Outcome {
     Skipped { path: PathBuf },
     /// アップロードの対象にできないファイルだった（R-4 など）。
     Warned { path: PathBuf, reason: MapError },
+    /// 起動時に、AWS の認証情報を読み込めなかった（A-3）。
+    /// 処理キューは動き続けるが、このあとの操作はすべて失敗する。
+    AuthFailed { reason: String },
 }
 
 /// 書き込み完了待ち（W-4）の設定。
@@ -111,6 +114,11 @@ pub fn spawn_s3(profile: Option<String>, options: Options) -> std::io::Result<Wo
             // run は、Action を送る側がすべて無くなるまで終わらない。
             runtime.block_on(async move {
                 let store = S3Store::new(profile.as_deref()).await;
+            // 起動した時点で、認証情報を読み込めるかを1回確かめる（A-3）。
+            // 最初のアップロードまで待つと、利用者が失敗に気づくのが遅れるため。
+            if let Err(reason) = store.check_credentials().await {
+                let _ = outcome_tx.send(Outcome::AuthFailed { reason });
+            }
                 run(store, action_rx, outcome_tx, options).await;
             });
         })?;

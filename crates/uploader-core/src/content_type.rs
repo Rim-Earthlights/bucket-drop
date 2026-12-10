@@ -22,6 +22,11 @@ const DEFAULT_CONTENT_TYPE: &str = "application/octet-stream";
 ///   | webp            | image/webp   |
 ///   | bmp             | image/bmp    |
 ///   | mp4             | video/mp4    |
+///   | pdf             | application/pdf |
+///   | svg             | image/svg+xml   |
+///   | html, htm       | text/html; charset=utf-8  |
+///   | txt             | text/plain; charset=utf-8 |
+///   | md              | text/plain; charset=utf-8 |
 ///   | それ以外、なし  | DEFAULT_CONTENT_TYPE |
 ///
 ///   大文字と小文字は区別しない（`A.PNG` も `image/png`）。
@@ -59,6 +64,15 @@ pub fn content_type(path: &Path) -> &'static str {
         "webp" => "image/webp",
         "bmp" => "image/bmp",
         "mp4" => "video/mp4",
+        // 2026-12-11 追加（Claude）
+        "pdf" => "application/pdf",
+        "svg" => "image/svg+xml",
+        // 文字のファイルは charset を付ける。付けないと、ブラウザが日本語を
+        // Shift_JIS などと取り違えて文字化けすることがある
+        "html" | "htm" => "text/html; charset=utf-8",
+        "txt" => "text/plain; charset=utf-8",
+        // text/markdown だとダウンロードになるブラウザがあるので、プレーンテキストとして表示させる
+        "md" => "text/plain; charset=utf-8",
         _ => DEFAULT_CONTENT_TYPE,
     }
 }
@@ -103,6 +117,28 @@ mod tests {
     }
 
     #[test]
+    fn pdf() {
+        assert_eq!(ct("a.pdf"), "application/pdf");
+    }
+
+    #[test]
+    fn svg() {
+        assert_eq!(ct("a.svg"), "image/svg+xml");
+    }
+
+    #[test]
+    fn html_と_htm_は_utf8_の_text_html() {
+        assert_eq!(ct("a.html"), "text/html; charset=utf-8");
+        assert_eq!(ct("a.htm"), "text/html; charset=utf-8");
+    }
+
+    #[test]
+    fn txt_と_md_は_utf8_のプレーンテキスト() {
+        assert_eq!(ct("a.txt"), "text/plain; charset=utf-8");
+        assert_eq!(ct("README.md"), "text/plain; charset=utf-8");
+    }
+
+    #[test]
     fn 大文字の拡張子も判定できる() {
         assert_eq!(ct("A.PNG"), "image/png");
         assert_eq!(ct("A.Jpeg"), "image/jpeg");
@@ -111,7 +147,8 @@ mod tests {
     #[test]
     fn ドットが複数あるときは最後の拡張子で判定する() {
         assert_eq!(ct("2026.11.07_a.png"), "image/png");
-        assert_eq!(ct("a.png.txt"), DEFAULT_CONTENT_TYPE);
+        assert_eq!(ct("a.png.txt"), "text/plain; charset=utf-8");
+        assert_eq!(ct("a.png.zip"), DEFAULT_CONTENT_TYPE);
     }
 
     #[test]

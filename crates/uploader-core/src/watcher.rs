@@ -56,7 +56,7 @@ pub fn watch(root: &Path, debounce: Duration, tx: Sender<FsChange>) -> notify::R
         Err(errors) => {
             // TODO(X-5): バッファあふれなどで取りこぼしたときは再スキャンする
             for error in errors {
-                eprintln!("[watcher] error: {error:?}");
+                tracing::error!("フォルダ監視でエラーが起きました: {error:?}");
             }
         }
     };
