@@ -62,7 +62,8 @@ pub enum ConfigError {
 
 /// 書かれていたままの値を確かめて、`Config` にする。
 ///
-/// ここを実装するのが課題。下の tests がすべて通れば完成。
+/// 本体は Claude が書いた（利用者が「先に動かしたい」と希望したため。2026-12-10）。
+/// 課題として書いてみたいときは、本体を `todo!()` に戻せばよい（課題の版はコミット `83515bd`）。
 ///
 /// ルール:
 ///   | 項目          | 書かれていた値                         | 結果                                   |
@@ -94,7 +95,31 @@ pub enum ConfigError {
 ///   構造体の一部だけを移動させたとき、残りのフィールドと、`raw` 全体はどうなるのか？
 ///   （試しに、最後に `println!("{raw:?}")` を足してコンパイルすると、コンパイラが教えてくれます。）
 pub fn validate(raw: RawConfig) -> Result<Config, ConfigError> {
-    todo!("ここを実装する")
+    // 空白だけの値は「書かれていない」と同じに扱う
+    let watch_root = raw
+        .watch_root
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(ConfigError::MissingWatchRoot)?;
+
+    let profile = raw
+        .profile
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let debounce_ms = raw.debounce_ms.unwrap_or(DEFAULT_DEBOUNCE_MS);
+    if !(MIN_DEBOUNCE_MS..=MAX_DEBOUNCE_MS).contains(&debounce_ms) {
+        return Err(ConfigError::DebounceOutOfRange(debounce_ms));
+    }
+
+    Ok(Config {
+        watch_root: PathBuf::from(watch_root),
+        profile,
+        debounce: Duration::from_millis(debounce_ms),
+    })
 }
 
 #[cfg(test)]

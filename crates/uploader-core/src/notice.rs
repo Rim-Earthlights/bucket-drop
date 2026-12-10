@@ -29,7 +29,7 @@ pub struct Notice {
 
 /// 長い理由の文を、通知に収まる1行に縮める。
 ///
-/// ここを実装するのが課題（その1）。
+/// 本体は Claude が書いた（2026-12-10）。課題の版はコミット `83515bd`。
 ///
 /// AWS SDK のエラーは、何行にもわたる長い英語の文になることがある。通知には先頭だけを出す
 /// （全文はログに残る）。
@@ -58,12 +58,19 @@ pub struct Notice {
 ///   では、ルール4（`…` を付ける）の結果は、なぜ `&str` では返せないのか？
 ///   その文字列は、どこに置かれていて、誰が持ち主なのかを考えてみてください。
 pub fn summarize(reason: &str, max_chars: usize) -> String {
-    todo!("ここを実装する（その1）")
+    let first = reason.lines().next().unwrap_or("").trim();
+    if first.chars().count() <= max_chars {
+        first.to_string()
+    } else {
+        // バイト位置ではなく文字単位で切るので、日本語の途中でパニックしない
+        let head: String = first.chars().take(max_chars).collect();
+        format!("{head}…")
+    }
 }
 
 /// 処理の結果から、通知の内容を作る。通知しないものは None。
 ///
-/// ここを実装するのが課題（その2）。先に上の `summarize`（その1）を実装すること。
+/// 本体は Claude が書いた（2026-12-10）。課題の版はコミット `83515bd`。
 ///
 /// ルール:
 ///   | Outcome        | title                      | text                             | detail                          |
@@ -95,7 +102,46 @@ pub fn summarize(reason: &str, max_chars: usize) -> String {
 ///   - 使わないフィールドは `..` で省ける
 ///   - 同じ形の `Notice` を何度も書くことになる。小さな関数にまとめるかどうかは、書いてみてから決めてよい
 pub fn notice_for(outcome: &Outcome) -> Option<Notice> {
-    todo!("ここを実装する（その2）")
+    let notice = match outcome {
+        Outcome::Uploaded { path, .. } => make("アップロード完了", file_name_of(path), None),
+        Outcome::Deleted { target } => make("削除完了", last_segment(&target.key), None),
+        Outcome::UploadFailed { path, reason, .. } => make(
+            "アップロード失敗",
+            file_name_of(path),
+            Some(summarize(reason, REASON_MAX_CHARS)),
+        ),
+        Outcome::DeleteFailed { target, reason } => make(
+            "削除失敗",
+            last_segment(&target.key),
+            Some(summarize(reason, REASON_MAX_CHARS)),
+        ),
+        Outcome::Warned { path, reason } => {
+            let detail = match reason {
+                MapError::NoBucketFolder => "バケット名のフォルダの中に置いてください",
+                _ => "ファイルの名前と場所を確認してください",
+            };
+            make("アップロードできません", file_name_of(path), Some(detail.to_string()))
+        }
+        Outcome::AuthFailed { reason } => {
+            make("AWS の認証に失敗しました", summarize(reason, REASON_MAX_CHARS), None)
+        }
+        Outcome::Skipped { .. } => return None,
+    };
+    Some(notice)
+}
+
+/// `Notice` を組み立てる。
+fn make(title: &str, text: String, detail: Option<String>) -> Notice {
+    Notice {
+        title: title.to_string(),
+        text,
+        detail,
+    }
+}
+
+/// キーの、最後の `/` より後ろ。`/` が無ければキー全体。
+fn last_segment(key: &str) -> String {
+    key.rsplit('/').next().unwrap_or(key).to_string()
 }
 
 /// `path` のファイル名の部分を `String` で返す。取り出せないときは、パス全体を返す。
