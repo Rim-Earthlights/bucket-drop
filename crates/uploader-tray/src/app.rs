@@ -35,7 +35,9 @@ use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::platform::run_return::EventLoopExtRunReturn;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{TrayIcon, TrayIconBuilder};
+
+use crate::icon::{self, State};
 
 use uploader_core::config::Config;
 use uploader_core::notice::notice_for;
@@ -170,6 +172,16 @@ pub fn run(config: Config) -> Result<(), String> {
                     if let Some(tray) = &tray {
                         let tooltip = if now_paused { TOOLTIP_PAUSED } else { TOOLTIP_WATCHING };
                         let _ = tray.set_tooltip(Some(tooltip));
+                        // アイコンの絵も切り替える。作れなかったら前の絵のまま続ける
+                        let state = if now_paused { State::Paused } else { State::Watching };
+                        match icon::icon(state) {
+                            Ok(new_icon) => {
+                                if let Err(e) = tray.set_icon(Some(new_icon)) {
+                                    tracing::warn!("トレイアイコンを切り替えられませんでした: {e}");
+                                }
+                            }
+                            Err(message) => tracing::warn!("{message}"),
+                        }
                     }
                     let message = if now_paused { "監視を一時停止しました" } else { "監視を再開しました" };
                     tracing::info!("{message}");
@@ -206,17 +218,9 @@ fn build_tray(menu: Option<Menu>) -> Result<TrayIcon, String> {
     TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_tooltip(TOOLTIP_WATCHING)
-        .with_icon(placeholder_icon()?)
+        .with_icon(icon::icon(State::Watching)?)
         .build()
         .map_err(|e| format!("トレイアイコンを作れませんでした: {e}"))
-}
-
-/// 仮のアイコン（オレンジ色の四角）。正式な .ico を受け取ったら差し替える。
-fn placeholder_icon() -> Result<Icon, String> {
-    const SIZE: u32 = 32;
-    // 1ピクセルは R, G, B, A の4バイト。それを SIZE × SIZE 個並べる
-    let rgba: Vec<u8> = (0..SIZE * SIZE).flat_map(|_| [0xff, 0x8c, 0x00, 0xff]).collect();
-    Icon::from_rgba(rgba, SIZE, SIZE).map_err(|e| format!("アイコンを作れませんでした: {e}"))
 }
 
 /// 結果を1行のログにする（X-9: 操作、バケット、キー、結果、エラー内容）。

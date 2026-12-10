@@ -11,6 +11,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod icon;
 mod logging;
 mod toast;
 
@@ -106,7 +107,7 @@ fn main() -> ExitCode {
 
 /// 引数から、設定ファイルの場所を決める。`--config <ファイル>` が無ければ既定の場所。
 fn config_path_from_args() -> Result<PathBuf, String> {
-    const USAGE: &str = "使い方: uploader-tray [--config <設定ファイル>]";
+    const USAGE: &str = "使い方: bucket-drop [--config <設定ファイル>]";
 
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
